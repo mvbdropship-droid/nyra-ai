@@ -1,0 +1,6 @@
+{
+  "appId": "com.quietscreen.app",
+  "appName": "Quiet Screen",
+  "webDir": "dist",
+  "bundledWebRuntime": false
+}

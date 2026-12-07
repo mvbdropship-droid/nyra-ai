@@ -1,0 +1,196 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install dependencies and build web app
+        run: |
+          npm install
+          npm run build
+          npx cap add android
+      - name: Add native background music service
+        shell: bash
+        run: |
+          mkdir -p android/app/src/main/res/raw
+          cp public/prank-sound.mp3 android/app/src/main/res/raw/prank_sound.mp3
+          mkdir -p android/app/src/main/java/com/quiet/quietscreen
+          cat > android/app/src/main/java/com/quiet/quietscreen/MusicPlaybackService.java <<'EOF'
+          package com.quiet.quietscreen;
+
+          import com.quietscreen.app.R;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.media.MediaPlayer;
+          import android.os.Build;
+          import android.os.IBinder;
+
+          public class MusicPlaybackService extends Service {
+            public static final String ACTION_STOP = "com.quietscreen.app.STOP_MUSIC";
+            private static final String CHANNEL_ID = "quiet_screen_music";
+            private static final int NOTIFICATION_ID = 4107;
+            private MediaPlayer player;
+
+            @Override public void onCreate() {
+              super.onCreate();
+              createNotificationChannel();
+            }
+
+            @Override public int onStartCommand(Intent intent, int flags, int startId) {
+              if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                stopPlayback();
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
+              }
+              startForeground(NOTIFICATION_ID, buildNotification());
+              if (player == null) {
+                player = MediaPlayer.create(this, R.raw.prank_sound);
+                if (player != null) {
+                  player.setLooping(true);
+                  player.setVolume(1.0f, 1.0f);
+                  player.setOnErrorListener((mp, what, extra) -> {
+                    stopPlayback(); stopForeground(true); stopSelf(); return true;
+                  });
+                  player.start();
+                } else {
+                  stopForeground(true); stopSelf();
+                }
+              } else if (!player.isPlaying()) player.start();
+              return START_STICKY;
+            }
+
+            private Notification buildNotification() {
+              Intent stopIntent = new Intent(this, MusicPlaybackService.class);
+              stopIntent.setAction(ACTION_STOP);
+              int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+              PendingIntent stopPendingIntent = PendingIntent.getService(this, 4108, stopIntent, flags);
+              Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                  ? new Notification.Builder(this, CHANNEL_ID) : new Notification.Builder(this);
+              builder.setSmallIcon(android.R.drawable.ic_media_play)
+                  .setContentTitle("Quiet Screen")
+                  .setContentText("Music is playing in the background")
+                  .setOngoing(true)
+                  .setCategory(Notification.CATEGORY_TRANSPORT)
+                  .addAction(new Notification.Action.Builder(android.R.drawable.ic_media_pause,
+                      "STOP MUSIC", stopPendingIntent).build());
+              return builder.build();
+            }
+
+            private void createNotificationChannel() {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
+                    "Background music", NotificationManager.IMPORTANCE_LOW);
+                channel.setDescription("Playback controls for Quiet Screen music");
+                NotificationManager manager = getSystemService(NotificationManager.class);
+                if (manager != null) manager.createNotificationChannel(channel);
+              }
+            }
+
+            private void stopPlayback() {
+              if (player != null) {
+                if (player.isPlaying()) player.stop();
+                player.release(); player = null;
+              }
+            }
+
+            @Override public void onTaskRemoved(Intent rootIntent) {
+              // Keep foreground music playing when the app is dismissed from Recents.
+              super.onTaskRemoved(rootIntent);
+            }
+            @Override public void onDestroy() { stopPlayback(); super.onDestroy(); }
+            @Override public IBinder onBind(Intent intent) { return null; }
+          }
+          EOF
+          mkdir -p android/app/src/main/java/com/quietscreen/app
+          cat > android/app/src/main/java/com/quietscreen/app/MainActivity.java <<'EOF'
+          package com.quietscreen.app;
+
+          import com.quiet.quietscreen.MusicPlaybackService;
+          import android.Manifest;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getBridge().getWebView().getSettings().setMediaPlaybackRequiresUserGesture(false);
+              getBridge().getWebView().addJavascriptInterface(new PlaybackBridge(), "NativePlayback");
+              if (Build.VERSION.SDK_INT >= 33 &&
+                  checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4109);
+              }
+              Intent serviceIntent = new Intent(this, MusicPlaybackService.class);
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent);
+              else startService(serviceIntent);
+            }
+
+            private class PlaybackBridge {
+              @JavascriptInterface public void stopPlayback() {
+                runOnUiThread(() -> {
+                  Intent stopIntent = new Intent(MainActivity.this, MusicPlaybackService.class);
+                  stopIntent.setAction(MusicPlaybackService.ACTION_STOP);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(stopIntent);
+                  else startService(stopIntent);
+                });
+              }
+            }
+          }
+          EOF
+          python3 - <<'PYMANIFEST'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          marker = '<application'
+          permissions = '''<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+          <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+          '''
+          s = s.replace(marker, permissions + marker, 1)
+          service = '''<service android:name="com.quiet.quietscreen.MusicPlaybackService"
+              android:exported="false" android:foregroundServiceType="mediaPlayback" />'''
+          s = s.replace('</application>', service + '\n</application>', 1)
+          p.write_text(s)
+          PYMANIFEST
+      - name: Sync Capacitor and build APK
+        run: |
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: quiet-screen-background-music-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
